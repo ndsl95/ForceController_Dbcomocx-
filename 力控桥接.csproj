@@ -1,0 +1,57 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net8.0-windows</TargetFramework>
+    <UseWindowsForms>true</UseWindowsForms>
+    <Nullable>disable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <RootNamespace>DBCommOcxDemo</RootNamespace>
+    <AssemblyName>DBCommOcxDemo</AssemblyName>
+    <Platforms>x86</Platforms>
+    <UseInteropServices>true</UseInteropServices>
+    <RootProjectDirectory>$(MSBuildProjectDirectory)</RootProjectDirectory>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Compile Remove="CheckOcx\**" />
+    <Compile Remove="DBComOCX\**" />
+    <EmbeddedResource Remove="CheckOcx\**" />
+    <EmbeddedResource Remove="DBComOCX\**" />
+    <None Remove="CheckOcx\**" />
+    <None Remove="DBComOCX\**" />
+    <Content Remove="CheckOcx\**" />
+    <Content Remove="DBComOCX\**" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Reference Include="DBCOMMOCXLibFC7">
+      <HintPath>Lib\Interop.DBCOMMOCXLibFC7.dll</HintPath>
+      <EmbedInteropTypes>False</EmbedInteropTypes>
+    </Reference>
+    <Reference Include="AxDBCOMMOCXLibFC7">
+      <HintPath>Lib\AxInterop.DBCOMMOCXLibFC7.dll</HintPath>
+      <EmbedInteropTypes>False</EmbedInteropTypes>
+    </Reference>
+  </ItemGroup>
+
+  <ItemGroup>
+    <PackageReference Include="MySqlConnector" Version="2.3.5" />
+    <PackageReference Include="StackExchange.Redis" Version="2.7.33" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <None Update="config.ini">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </None>
+    <Content Include="Lib\AxInterop.DBCOMMOCXLibFC7.dll">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+      <Visible>false</Visible>
+    </Content>
+    <Content Include="Lib\Interop.DBCOMMOCXLibFC7.dll">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+      <Visible>false</Visible>
+    </Content>
+  </ItemGroup>
+
+</Project>
