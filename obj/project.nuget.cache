@@ -1,0 +1,14 @@
+{
+  "version": 2,
+  "dgSpecHash": "lxyi2ZxSbg8j7/pvB3rqv+0JFXDeVOGgK3nBkPXVK63+lYInV8suA3MycilMnaai5f1nvmLjyQIz0TOGxjJXFg==",
+  "success": true,
+  "projectFilePath": "H:\\Trae\\力控桥接\\力控桥接.csproj",
+  "expectedPackageFiles": [
+    "C:\\Users\\60553\\.nuget\\packages\\microsoft.extensions.logging.abstractions\\7.0.1\\microsoft.extensions.logging.abstractions.7.0.1.nupkg.sha512",
+    "C:\\Users\\60553\\.nuget\\packages\\mysqlconnector\\2.3.5\\mysqlconnector.2.3.5.nupkg.sha512",
+    "C:\\Users\\60553\\.nuget\\packages\\pipelines.sockets.unofficial\\2.2.8\\pipelines.sockets.unofficial.2.2.8.nupkg.sha512",
+    "C:\\Users\\60553\\.nuget\\packages\\stackexchange.redis\\2.7.33\\stackexchange.redis.2.7.33.nupkg.sha512",
+    "C:\\Users\\60553\\.nuget\\packages\\system.io.pipelines\\5.0.1\\system.io.pipelines.5.0.1.nupkg.sha512"
+  ],
+  "logs": []
+}

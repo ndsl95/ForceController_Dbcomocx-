@@ -1,0 +1,826 @@
+氓洲隧道智能监控系统 — 后端需求规格说明书
+
+版本: v1.0 | 日期: 2026-07-16
+
+============================================================
+
+一、项目背景
+
+氓洲隧道现有力控 ForceControl 7.x SCADA 系统，通过 COM 接口可获取 3170+ 实时测点数据。当前桥接程序已实现力控数据多线程读取并写入 Redis。为满足隧道设备管理、数字孪生展示、报警联动等需求，需开发一套完整的后端管理系统。
+
+============================================================
+
+二、系统架构
+
+                               ┌─────────────────┐
+                               │   Unity3D 前端   │  (数字孪生可视化)
+                               └────────┬────────┘
+                                        │ WebSocket / HTTP
+                               ┌────────▼────────┐
+                               │    Web API       │
+                               │  (ASP.NET Core)  │
+                               └──┬────┬────┬───┘
+                                  │    │    │
+                         ┌────────▼┐  ┌▼──────┐  ┌──────────┐
+                         │  MySQL   │  │ Redis │  │ 力控桥接   │
+                         │ (元数据)  │  │(实时值)│  │(已有程序)  │
+                         └─────────┘  └───────┘  └───────────┘
+
+组件职责:
+  力控桥接程序 - 多线程读取力控 Tag → 写入 Redis，已开发完成
+  Redis       - 实时数据缓存（Hash 分组存储），亚毫秒级读取
+  MySQL       - 设备元数据、映射关系、报警记录、用户权限、日志
+  Web API     - RESTful + WebSocket，数据聚合、权限控制、报警引擎
+  Unity3D 前端 - 数字孪生可视化，接收实时数据驱动模型
+
+============================================================
+
+三、隧道区域架构
+
+项目共 7 个区域:
+
+  编号  区域名称          代号
+   1    左洞车道层        left_lane
+   2    右洞车道层        right_lane
+   3    左洞疏散通道      left_escape
+   4    右洞疏散通道      right_escape
+   5    北工作井          north_shaft
+   6    南工作井          south_shaft
+   7    南管理用房        south_admin
+
+力控 Tag 命名包含区域前缀（如 LeftACU / RightACU），可自动匹配区域。
+
+============================================================
+
+四、设备类型定义（来自力控组态软件）
+
+本项目对接力控 ForceControl 7.x 组态软件，共 18 类设备，按能力分为四类:
+
+能力矩阵:
+设备名称       设备数据  设备控制  设备状态
+车道指示器       ✓         ✓        ✓
+射流风机         ✓         ✓        ✓
+水泵             ✓         ✓        ✓
+卷帘门           ✓         ✓        ✓
+防火门           ✓         ✓        ✓
+照明控制         ✓         ✓        ✓
+电表             ✓                  ✓
+摄像头           ✓                  ✓
+COVI             ✓                  ✓
+风速风向         ✓                  ✓
+三相电表         ✓
+电器火灾         ✓
+感温光纤         ✓
+消防电源                           ✓
+电力监控                           ✓
+射流风机主机                        ✓
+消防主机                            ✓
+卷帘门主机                          ✓
+
+设备分类:
+  全功能型 (数据+控制+状态): 车道指示器、射流风机、水泵、卷帘门、防火门、照明控制
+    前端可读取数据、下发控制指令、监控运行状态
+  监测型 (数据+状态): 电表、摄像头、COVI、风速风向
+    前端只读数据和状态，不支持下控
+  纯监测型 (仅数据): 三相电表、电器火灾、感温光纤
+    前端只读传感器数值
+  状态汇总型 (仅状态): 消防电源、电力监控、射流风机主机、消防主机、卷帘门主机
+    汇总子设备状态，只展示不操作
+
+典型 Tag 命名规范（推测，需从 GetAllTagName() 实际数据确认）:
+  射流风机   Fan_XXX_*          例: Fan_001_IA(电流) / Fan_001_RUN(运行) / Fan_001_START(启动)
+  车道指示器 LI_XXX_* 或 Lane_*  例: 状态 / 控制
+  水泵       Pump_XXX_*          例: 运行 / 故障 / 启停
+  COVI       COVI_XXX_*          例: CO浓度 / VI能见度
+  风速风向   WS_XXX_* 或 Wind_*  例: 风速 / 风向
+  电表       EM_XXX_*            例: 电压 / 电流 / 功率 / 电度
+  卷帘门     Door_XXX_* 或 Shutter_*  例: 开/关/状态
+  防火门     FD_XXX_*            例: 状态 / 控制
+
+============================================================
+
+五、核心功能模块
+
+5.1 设备管理
+
+  5.1.1 设备元数据（死数据）
+  每个传感器/设备需存储以下元数据:
+    唯一ID     VARCHAR(128)  类型编码 + 桩号，全局唯一
+    设备名称   VARCHAR(256)  中文名称，如"北工作井半球摄像机"
+    设备类型   VARCHAR(64)   风机/水泵/摄像机/传感器等
+    所属区域   INT FK        关联 zone 表
+    桩号       VARCHAR(64)   隧道里程桩号
+    安装位置   VARCHAR(256)  文字描述
+    厂家       VARCHAR(128)  制造商
+    型号       VARCHAR(128)  设备型号
+    铭牌编号   VARCHAR(128)  铭牌唯一编码
+    生产日期   DATE
+    安装日期   DATE
+    额定参数   JSON          如 {"电压":"380V","功率":"55kW"}
+    状态       TINYINT       0=离线 1=正常 2=报警 3=故障
+    创建时间   DATETIME
+    更新时间   DATETIME
+
+  5.1.2 Excel 批量导入
+    - 解析 Excel → 自动按区域分类导入
+    - 支持增量更新（按唯一ID去重）
+    - 导入前预览、校验
+
+5.2 Tag 映射管理
+
+  5.2.1 自动映射规则
+  力控桥接程序通过 GetAllTagName() 获取全部 3170+ 测点，系统根据命名规则自动匹配:
+    Fan_001_IA   → 设备类型=Fan, 编号=001, 字段=IA (A相电流)
+    Fan_001_IB   → 同上设备, 字段=IB (B相电流)
+    Fan_001_IC   → 同上设备, 字段=IC (C相电流)
+    LeftACU\D45  → 区域=左洞, 设备=ACU箱, 字段=D45
+    M* 后缀      → 不存储到 Redis（M92, M100 等）
+
+  5.2.2 映射表结构
+    tag_name      VARCHAR(256) PK  力控完整 Tag 名
+    equipment_id  INT FK           关联设备表
+    field_code    VARCHAR(64)      字段编码（IA/IB/D45等）
+    field_name    VARCHAR(128)     字段中文含义（A相电流）
+    field_unit    VARCHAR(32)      单位（A/V/kW）
+    data_type     VARCHAR(16)      int / float / bool / string
+    zone_id       INT FK           冗余，便于快速查询
+    is_alarm      TINYINT          是否为报警字段
+    alarm_rule    JSON             报警规则配置
+
+  5.2.3 传感器字段标准
+  三相电机设备的标准字段集:
+    电压: UA / UB / UC      (三相电压)
+    电流: IA / IB / IC      (三相电流)
+    功率: PA / PB / PC / P  (有功功率)
+    电度: E                 (累计电度)
+    状态: RUN / FAULT       (运行/故障)
+    控制: START / STOP      (远程控制)
+
+5.3 实时数据服务
+
+  5.3.1 Redis 存储结构
+    Hash Key: "Fan_001"
+      Field:  "Fan_001_IA"
+      Value:  "125.6"
+
+  Hash Key: "LeftACU"
+    Field:  "LeftACU\D45"
+    Value:  "1"
+
+  5.3.2 前端数据查询 API
+    GET /api/data?zone=left_lane&device_type=fan&time=now
+    返回 JSON: zone名称 + devices数组(含id/name/values/status)
+
+  5.3.3 WebSocket 推送
+    - 前端订阅指定区域/设备
+    - 服务器每秒从 Redis 读取最新值，批量推送
+    - 断线自动重连
+
+5.4 可配置数据表
+
+  5.4.1 表配置管理
+  运营人员可自定义前端显示哪些表、哪些字段:
+    表类型ID     唯一标识（如 tunnel_fan_status）
+    表名称       "隧道风机运行状态表"
+    关联区域     可多选
+    关联设备类型 风机/水泵/摄像机...
+    显示字段     从 tag_mapping 中选择字段
+    排序规则     默认排序字段和方向
+    刷新间隔     秒级
+
+  前端只需传入 表类型 + 时间范围 即可获取完整数据:
+    GET /api/table/tunnel_fan_status?time=2026-07-16T10:00:00
+
+  5.4.2 配置界面
+    - 拖拽式字段选择
+    - 实时预览
+    - 配置热发布（无需重启）
+
+5.5 Unity3D 集成
+
+  5.5.1 模型版本管理
+    - 版本号管理: 当前版本 / 历史版本
+    - 模型数据导出: 导出所有模型 ID、坐标、绑定 Tag
+    - 模型数据导入: 导入新版本模型关联关系
+    - 传感器绑定: 模型面片 ↔ Tag 字段 绑定
+
+  5.5.2 实时数据驱动
+    WebSocket 推送模型动画数据:
+      model_id: "Fan_001"
+      animations: [{ prop: "rotation_speed", value: 1450 }, { prop: "status_color", value: "green" }]
+    - 风机旋转速度 = f(电流, 额定转速)
+    - 设备状态灯 = 正常(绿) / 报警(黄) / 故障(红)
+    - 点击模型 → 弹出设备详情面板
+
+5.6 智能报警引擎
+
+  5.6.1 报警分级
+    L1 预警 - 接近警戒值                    - 日志记录
+    L2 报警 - 超出阈值                      - 推送通知 + U3D 黄色
+    L3 故障 - 设备停机/通讯中断             - 推送 + 短信 + U3D 红色 + 创工单
+
+  5.6.2 报警规则类型
+    单点阈值 - 电流 > 150A                  - min / max / 持续时间
+    变化率   - 温度 5秒内上升 > 10°C        - delta / 时间窗口
+    趋势     - 连续 3 次采样上升            - 连续次数
+    关联     - 电流↑ + 风量↓               - 多 Tag 逻辑组合
+    通讯     - 200ms 内无数据更新           - 超时时间
+    离线     - 设备连续 3 次读取失败        - 失败次数
+
+  5.6.3 报警生命周期
+    触发 → 确认(人工) → 处理中 → 恢复/关闭
+    各环节: 写入报警表 / 标注确认人时间戳 / 写入处理记录关联工单
+
+  5.6.4 报警通知渠道
+    WebSocket       - U3D 前端实时显示
+    短信            - L3 故障紧急通知
+    钉钉/企微 Webhook - 运维群通知
+    邮件            - 日报/周报汇总
+
+5.7 权限与用户管理
+
+  5.7.1 角色体系
+    超级管理员        - 所有项目/所有隧道     - 可创建多隧道、管理所有用户
+    隧道管理员        - 指定隧道              - 可管理该隧道设备、创建子用户
+    运维工程师        - 指定隧道              - 查看+操作设备（下发指令）
+    巡检人员(临时)    - 指定隧道，只读        - 仅查看设备数据，不可操作
+    只读用户          - 指定隧道/区域         - 纯查看，不可导出
+
+  5.7.2 功能权限矩阵
+    功能           超管  隧道管理员  运维  巡检  只读
+    创建项目/隧道    ✓
+    管理设备         ✓       ✓
+    编辑映射         ✓       ✓
+    下发指令         ✓       ✓       ✓
+    查看实时数据     ✓       ✓       ✓     ✓     ✓
+    查看历史趋势     ✓       ✓       ✓     ✓     ✓
+    配置报警规则     ✓       ✓
+    管理用户         ✓     ✓(本隧道)
+    导出数据         ✓       ✓
+
+  5.7.3 账户管理
+    - 支持账号密码 + Token 双认证
+    - Token 过期时间可配置
+    - 登录失败次数限制，临时锁定
+    - 操作日志审计（谁在什么时候做了什么）
+
+5.8 消息中心
+
+  5.8.1 消息类型
+    报警消息 - "风机001 A相电流 165A 超限"  - 持久化 ✓
+    系统通知 - "版本 2.1.0 已发布"          - 持久化 ✓
+    操作日志 - "admin 修改了 Fan_001 报警阈值" - 持久化 ✓
+    工单消息 - "工单 #20260716-001 已分配给你" - 持久化 ✓
+
+  5.8.2 设备日志
+    设备日志表: 设备ID / 时间 / 事件类型(启动/停止/报警/恢复/操作) / 事件详情(JSON) / 操作人
+    查询示例: 过去 7 天风机 001 的启停记录
+
+  5.8.3 错误报告
+    - 通讯中断自动记录
+    - 数据异常标记
+    - 错误统计（按设备/按时间）
+    - 支持按日期范围导出
+
+5.9 历史数据与报表
+
+5.9.1 历史数据存储策略
+
+  存储层级        间隔              保留周期      记录量级        用途
+  原始数据(Raw)   扫描周期(~1s)      7 天         ~1900万/天      精确回溯、故障分析
+  分钟快照        1 分钟均值         30 天        ~440万/月       趋势曲线、小时报表
+  小时快照        1 小时均值/极值    365 天       ~270万/年       日报、月报、年报
+  日汇总          日 max/min/avg     永久         ~10万/年        长期趋势对比、年报
+
+  存储引擎建议: 原始数据用 TDengine / TimescaleDB(时序数据库)，分钟/小时快照可在 MySQL 中存储。
+
+5.9.2 设备历史数据查询（按时间范围）
+
+  GET /api/data/history/range?tag=Fan_001_IA&start=...&end=...&interval=1m
+
+  参数:
+    tag       - Tag 名称，支持逗号分隔多个
+    start     - 开始时间(ISO 8601)
+    end       - 结束时间(ISO 8601)
+    interval  - 数据间隔: raw/1m/5m/15m/1h/1d，默认自动选最佳粒度
+    aggregate - 聚合方式: avg(默认)/max/min/first/last
+    limit     - 最大返回条数，默认10000
+
+  响应示例:
+    {
+      "tag": "Fan_001_IA",
+      "interval": "1m",
+      "aggregate": "avg",
+      "data": [
+        {"t": "2026-07-01T00:00:00Z", "v": 125.6, "q": 192},
+        {"t": "2026-07-01T00:01:00Z", "v": 124.8, "q": 192}
+      ],
+      "total": 23040,
+      "unit": "A"
+    }
+  注: q=质量码(192=Good), total=总条数(可超limit，调用方需分页)
+
+5.9.3 设备历史数据查询（按设备）
+
+  GET /api/data/history/device/{equipmentId}?start=...&end=...
+
+  一次性返回设备下所有 Tag 的历史数据，按 Tag 分组结构返回。
+
+5.9.4 历史趋势曲线数据
+
+  GET /api/data/history/trend?tags=Fan_001_IA,Fan_001_IB,Fan_001_IC&start=...&end=...&interval=5m
+
+  功能:
+    - 多 Tag 叠加: 同一坐标轴叠加多条曲线(如三相电流)
+    - 双 Y 轴: 不同量纲参数使用左右双 Y 轴
+    - 时间缩放: 支持拖拽缩放、滚轮缩放时间轴
+    - 区间选择: 框选时间段，联动显示统计值
+    - 标注点: 报警发生时刻自动标注竖线+标签
+    - 数据点提示: 鼠标悬停显示时间、数值、质量码
+
+  返回格式:
+    {
+      "series": [
+        {"tag": "Fan_001_IA", "name": "A相电流", "unit": "A", "color": "#2196F3", "yAxis": "left", "points": [...]},
+        {"tag": "Fan_001_IB", "name": "B相电流", "unit": "A", "color": "#4CAF50", "yAxis": "left", "points": [...]},
+        {"tag": "Fan_001_TEMP", "name": "绕组温度", "unit": "°C", "color": "#FF5722", "yAxis": "right", "points": [...]}
+      ],
+      "annotations": [{"t": "2026-07-03T08:15:00Z", "label": "A相过流报警", "level": "L2"}]
+    }
+
+5.9.5 数据对比查询
+
+  支持三种对比维度:
+
+  A. 时间段对比 - 同一 Tag 不同时段，如本周 vs 上周
+    GET /api/data/history/compare?tag=Fan_001_IA&periods=时段1,时段2
+
+  B. 同类型设备对比 - 同区域同类设备同一指标
+    GET /api/data/history/compare?deviceType=fan&field=IA&zone=left_lane&time=...
+
+  C. 关联参数对比 - 关联参数相关性分析
+    GET /api/data/history/compare?tags=Fan_001_IA,Fan_001_SPEED&start=...&end=...
+
+  返回 delta 差异值(本周vs上周的avg/max/min变化)
+
+5.9.6 数据采样查询
+
+  GET /api/data/history/sample?tag=Fan_001_IA&start=...&end=...&points=500
+
+  参数:
+    points - 期望数据点数，系统自动计算采样间隔
+    method - 降采样算法: LTTB(默认,保留视觉特征)/uniform(均匀)/random
+
+  注: LTTB(Largest-Triangle-Three-Buckets)算法保证减少数据量时不丢失趋势和尖峰。
+
+5.9.7 聚合查询
+
+  GET /api/data/history/aggregate?tag=Fan_001_IA&start=...&end=...&group=1d&fields=avg,max,min,count,sum,diff,p95
+
+  参数:
+    group  - 分组粒度: 1h/1d/1w/1M/1y
+    fields - 聚合维度: avg/max/min/count/sum/diff/p95
+
+  特殊聚合场景:
+    日用电量      fields=diff,group=1d    累计值每日增量
+    月度运维报告  fields=avg,max,min,count,group=1M
+    设备运行时长  fields=count,group=1d,filter=v>0
+
+5.9.8 历史数据导出
+
+  POST /api/data/history/export
+
+  请求体:
+    {"tags": [...], "start": "...", "end": "...", "interval": "1h", "format": "xlsx", "template": "monthly_report"}
+
+  导出格式:
+    XLSX - 多Sheet(每Tag一个Sheet)，带图表，月报年报提交
+    CSV  - 单文件纯数据，用于Python/Matlab处理
+    PDF  - 排版表格+趋势图截图，打印归档
+    JSON - 结构化数据，第三方系统消费
+
+  异步导出: 数据量>10万条时自动异步，返回taskId轮询，完成后临时下载(24h有效)
+    POST /api/data/history/export  →  {"taskId": "export_abc123", "status": "processing"}
+    GET  /api/data/history/export/{taskId}  →  {"status": "done", "url": "/files/export_abc123.xlsx"}
+
+5.9.9 自动报表
+
+  报表类型  周期          内容                                                    推送方式
+  日报      每日 08:00    昨日报警汇总(按级别/区域)、异常运行时长、环境数据趋势    钉钉/企微群推送
+  周报      每周一 09:00  本周报警趋势、设备故障率、运维事件统计                    邮件+系统内查看
+  月报      每月1日 09:00 设备可用率、能耗汇总、工单统计、同比环比分析             邮件+PDF归档
+  年报      每年1月1日    全年运行总结、设备生命周期统计、大修计划建议             邮件+PDF归档
+  自定义    用户配置      自由选择Tag、统计维度、时间范围、输出格式                 在线预览+导出
+
+  自定义报表配置示例:
+    {"name": "射流风机月度报告", "cron": "0 9 1 * *", "zone": "left_lane",
+     "deviceType": "fan", "fields": ["IA","IB","IC","RUN"],
+     "aggregates": ["avg","max","min","runtime"], "format": "xlsx",
+     "recipients": ["engineer@tunnel.com"], "pushChannel": ["email","dingtalk"]}
+
+5.10 数据开放与 API 管理
+
+5.10.1 开放 API 管理平台
+
+  统一管理对外 API 的管理界面:
+
+  管理功能:
+    - API 密钥管理: 为每个第三方系统创建独立API Key，可启用/禁用/重置
+    - 调用配额: 按Key设置QPS上限、日调用量上限
+    - IP 白名单: 绑定允许调用IP或IP段
+    - 接口授权: 按Key授权可调用API范围(细粒度到接口级别)
+    - 调用日志: 记录每次API调用的Key/IP/路径/耗时/响应码
+    - 调用统计: 按Key/接口/时间三维度统计调用量和趋势
+    - 熔断保护: 单Key异常高频调用自动熔断
+
+  API Key 配置示例:
+    {"key": "ak-3a8b...", "name": "交通局数据平台", "status": "active",
+     "rateLimit": {"qps": 10, "daily": 100000},
+     "ipWhitelist": ["10.0.1.0/24"], "permissions": [{"path":"/api/data/realtime","methods":["GET"]}],
+     "expiresAt": "2027-06-01T00:00:00Z"}
+
+5.10.2 数据订阅推送(MQTT/Webhook)
+
+  MQTT 主题规范:
+    tunnel/{tunnelId}/zone/{zoneId}/device/{deviceType}/{deviceId}/{tag}
+    例: tunnel/1/zone/left_lane/device/fan/Fan_001/IA → 125.6
+        tunnel/1/alarm/L2 → {...}
+        tunnel/1/device/+/+/+/+ → 通配符订阅所有设备数据
+        tunnel/1/alarm/# → 订阅所有级别报警
+
+  MQTT 配置:
+    QoS: 数据QoS0(至多一次), 报警QoS1(至少一次)
+    保留消息: 设备状态Tag开启Retained, 新订阅者立即获取最新值
+    认证: 用户名密码+ClientID绑定API Key
+    遗嘱消息: 客户端断线自动发布离线通知
+
+  Webhook 回调推送:
+    {"name": "消防平台报警订阅", "type": "webhook",
+     "url": "https://fire-system.example.com/api/tunnel-alarm-callback",
+     "secret": "whsec_xxx", "events": ["alarm.L2", "alarm.L3", "device.offline"],
+     "filters": {"zone": ["left_lane","right_lane"], "deviceType": ["fan","pump"]},
+     "retryPolicy": {"maxRetries": 3, "backoffMs": [1000, 5000, 30000]}}
+
+  推送事件类型:
+    device.value.changed   - Tag值变化超过死区
+    device.status.changed  - 设备状态变化(正常→报警→故障→离线)
+    alarm.L1/L2/L3         - 对应级别报警触发
+    alarm.restored         - 报警恢复
+    device.offline/online  - 设备通讯中断/恢复
+    system.maintenance     - 系统维护通知
+
+5.10.3 第三方系统对接
+
+  对接系统            协议                    方向      数据内容
+  交通局监控中心      REST API + WebSocket     ↑ 上行    隧道实时状态、COVI环境数据
+  消防联动平台        Webhook + MQTT           ↑ 上行    L2/L3报警实时推送、消防状态
+  电力监控系统        OPC UA Server            ↑ 上行    电表数据、电力监控状态
+  视频监控平台        REST API                 ↓ 下行    调取摄像头RTSP流地址
+  气象站/路侧设备     MQTT                     ↓ 下行    接收外部气象、交通流数据
+  运维工单系统        REST API                 ↑↓ 双向   创建工单、同步状态
+  GIS 地图平台        REST API                 ↑ 上行    隧道位置、设备坐标GeoJSON
+  短信/邮件网关       SMTP/SMS API             ↑ 上行    L3报警短信、报表邮件
+
+  对接配置示例:
+    {"systemCode": "FIRE_PLATFORM", "systemName": "消防联动平台",
+     "protocol": "webhook", "direction": "upload",
+     "config": {"url": "https://fire.example.com/alarm", "authType": "hmac_sha256"},
+     "dataMapping": {"alarmType": "event.type", "deviceName": "event.deviceName"},
+     "healthCheck": {"interval": 60, "timeout": 5000}}
+
+5.10.4 接口文档自动生成
+
+  基于代码注释和路由自动生成 OpenAPI(Swagger)文档:
+
+  功能:
+    - Swagger UI: 在线交互式API文档，浏览器中直接调试接口
+    - OpenAPI 3.0规范: JSON/YAML格式，可导入Postman、Apifox
+    - 多语言SDK生成: 自动生成C#/Python/JavaScript/Java SDK
+    - 版本管理: 按API版本(v1/v2)分别生成文档，标注废弃接口
+    - 变更日志: 自动记录API新增/修改/废弃变更
+    - 权限标注: 每个接口标注所需角色权限
+    - Mock 服务: 根据OpenAPI定义自动启动Mock服务器
+
+  访问入口:
+    开发环境: http://localhost:5000/swagger
+    生产环境: https://api.tunnel-monitor.com/docs
+    导出: GET /api/docs/openapi.json 或 /api/docs/openapi.yaml
+
+5.10.5 数据开放矩阵
+
+  通道            实时性    数据量            主动推送  适用场景
+  REST API        秒级      中小量(<1万条)    ✗         Web前端、移动端、按需查询
+  WebSocket       亚秒级    中等(持续推送)    ✓         Unity3D数字孪生、实时仪表盘
+  MQTT            亚秒级    大规模(万级设备)  ✓         IoT平台、SCADA集成
+  Webhook         秒级      少量(事件驱动)    ✓         报警通知、第三方联动
+  OPC UA          亚秒级    大规模            ✓         传统工业SCADA系统对接
+  CSV/Excel导出   分钟级    海量(百万级)      ✗         离线分析、合规归档
+  SDK             取决于通道  —               —          降低第三方对接开发成本
+
+============================================================
+
+六、数据库核心表设计
+
+6.1 表清单
+
+表名                 说明                    记录量级
+zone                 区域表                   7
+equipment            设备表                  ~120
+equipment_param      设备额定参数            ~500
+tag_mapping          Tag 映射表              ~3200
+tag_value_snapshot   历史快照(每小时)         ~230万/月
+alarm_rule           报警规则                ~200
+alarm_record         报警记录                ~1000/月
+user                 用户表                  ~50
+role                 角色表                  5
+user_tunnel          用户隧道权限            ~50
+operation_log        操作日志                ~5000/月
+device_log           设备日志                ~10000/月
+table_config         前端表配置              ~20
+model_version        U3D 模型版本            ~50
+model_binding        模型 Tag 绑定           ~500
+
+6.2 关键 SQL
+
+CREATE TABLE zone (
+    id     INT PRIMARY KEY AUTO_INCREMENT,
+    code   VARCHAR(32)  NOT NULL UNIQUE,
+    name   VARCHAR(64)  NOT NULL,
+    sort   INT DEFAULT 0
+);
+
+CREATE TABLE equipment (
+    id          INT PRIMARY KEY AUTO_INCREMENT,
+    unique_id   VARCHAR(128) NOT NULL UNIQUE,
+    name        VARCHAR(256) NOT NULL,
+    device_type VARCHAR(64)  NOT NULL,
+    zone_id     INT NOT NULL,
+    stake_no    VARCHAR(64),
+    location    VARCHAR(256),
+    vendor      VARCHAR(128),
+    model       VARCHAR(128),
+    nameplate   VARCHAR(128),
+    produce_date DATE,
+    install_date DATE,
+    rated_params JSON,
+    status      TINYINT DEFAULT 1,
+    created_at  DATETIME DEFAULT CURRENT_TIMESTAMP,
+    updated_at  DATETIME DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+    FOREIGN KEY (zone_id) REFERENCES zone(id)
+);
+
+CREATE TABLE tag_mapping (
+    id            INT PRIMARY KEY AUTO_INCREMENT,
+    tag_name      VARCHAR(256) NOT NULL UNIQUE,
+    equipment_id  INT,
+    field_code    VARCHAR(64),
+    field_name    VARCHAR(128),
+    field_unit    VARCHAR(32),
+    data_type     VARCHAR(16) DEFAULT 'float',
+    zone_id       INT NOT NULL,
+    is_alarm      TINYINT DEFAULT 0,
+    alarm_rule    JSON,
+    FOREIGN KEY (equipment_id) REFERENCES equipment(id),
+    FOREIGN KEY (zone_id) REFERENCES zone(id)
+);
+
+CREATE TABLE alarm_rule (
+    id            INT PRIMARY KEY AUTO_INCREMENT,
+    tag_mapping_id INT NOT NULL,
+    rule_type     VARCHAR(32) NOT NULL,
+    rule_config   JSON NOT NULL,
+    level         TINYINT DEFAULT 2,
+    enabled       TINYINT DEFAULT 1,
+    created_at    DATETIME DEFAULT CURRENT_TIMESTAMP,
+    FOREIGN KEY (tag_mapping_id) REFERENCES tag_mapping(id)
+);
+
+CREATE TABLE user (
+    id            INT PRIMARY KEY AUTO_INCREMENT,
+    username      VARCHAR(64) NOT NULL UNIQUE,
+    password_hash VARCHAR(256) NOT NULL,
+    display_name  VARCHAR(64),
+    phone         VARCHAR(20),
+    email         VARCHAR(128),
+    role_id       INT NOT NULL,
+    status        TINYINT DEFAULT 1,
+    token         VARCHAR(256),
+    token_expire  DATETIME,
+    login_fails   INT DEFAULT 0,
+    lock_until    DATETIME,
+    created_at    DATETIME DEFAULT CURRENT_TIMESTAMP,
+    FOREIGN KEY (role_id) REFERENCES role(id)
+);
+
+CREATE TABLE user_tunnel (
+    id        INT PRIMARY KEY AUTO_INCREMENT,
+    user_id   INT NOT NULL,
+    zone_id   INT NOT NULL,
+    FOREIGN KEY (user_id) REFERENCES user(id),
+    FOREIGN KEY (zone_id) REFERENCES zone(id),
+    UNIQUE KEY (user_id, zone_id)
+);
+
+============================================================
+
+七、API 接口总览
+
+7.1 设备管理
+GET    /api/zones                            获取所有区域
+GET    /api/zones/{id}/equipments            获取区域下设备
+GET    /api/equipments/{id}                  设备详情(含死活数据)
+POST   /api/equipments                       新增设备
+PUT    /api/equipments/{id}                  更新设备
+POST   /api/equipments/import/excel          Excel 导入
+GET    /api/equipments/{id}/tags             设备关联的 Tag
+PUT    /api/equipments/{id}/tags             更新 Tag 映射
+
+7.2 实时数据
+GET    /api/data/realtime?zone={zone}        按区域获取实时值
+GET    /api/data/realtime?device={id}        按设备获取实时值
+GET    /api/data/history?tag={name}&start=&end= 历史数据
+WS     /ws/realtime                          WebSocket 实时推送
+
+7.3 报警
+GET    /api/alarms?status=active             活跃报警列表
+GET    /api/alarms?start=&end=               历史报警
+POST   /api/alarms/{id}/ack                  确认报警
+POST   /api/alarms/{id}/close                关闭报警
+GET    /api/alarms/rules                     报警规则列表
+POST   /api/alarms/rules                     创建规则
+PUT    /api/alarms/rules/{id}                更新规则
+
+7.4 用户与权限
+POST   /api/auth/login                       登录获取 Token
+POST   /api/auth/logout                      登出
+GET    /api/users                            用户列表
+POST   /api/users                            创建用户
+PUT    /api/users/{id}                       更新用户
+DELETE /api/users/{id}                       删除用户
+PUT    /api/users/{id}/tunnels               更新隧道权限
+
+7.5 Unity3D
+GET    /api/model/version                    获取当前版本
+GET    /api/model/export                     导出模型绑定数据
+POST   /api/model/import                     导入模型绑定数据
+GET    /api/model/bindings                   获取所有模型-Tag绑定
+
+7.6 消息与日志
+GET    /api/messages                         消息列表
+PUT    /api/messages/{id}/read               标记已读
+GET    /api/logs/device/{id}                 设备日志
+GET    /api/logs/operation                   操作日志
+
+============================================================
+
+八、非功能需求
+
+实时数据延迟    - Redis 写入到前端展示 < 500ms
+API 响应时间    - 单次查询 < 200ms (P99)
+并发连接数      - WebSocket 支持 50+ 客户端
+数据保留        - 实时数据 7天 / 分钟快照 30天 / 小时快照 1年
+可用性          - 99.5% (允许计划内维护)
+安全性          - Token 认证 / HTTPS / SQL 注入防护 / XSS 防护
+部署方式        - Windows Server / Docker
+
+============================================================
+
+九、里程碑
+
+M0 [已完成]  力控桥接 + Redis 数据链路        交付: 桥接程序
+M1           数据库设计 + Excel导入 + 设备分类  交付: MySQL表 + 导入功能
+M2           Tag自动映射 + 实时数据API         交付: 映射引擎 + REST API
+M3           权限系统 + 用户管理               交付: 认证模块
+M4           智能报警引擎                      交付: 报警规则 + 通知
+M5           Unity3D集成 + WebSocket           交付: U3D实时驱动
+M6           前端表配置 + 历史趋势             交付: 管理后台 + 趋势图
+M7           消息中心 + 日志系统               交付: 日志+消息模块
+M8           工单 + 巡检 + 移动端              交付: 完整运维体系
+
+============================================================
+
+十、技术选型
+
+后端框架      ASP.NET Core 8.0          现有项目技术栈，性能优秀
+数据库        MySQL 8.0                  元数据存储，成熟稳定
+缓存          Redis 7.x                  已有桥接程序写入，直读即可
+认证          JWT (Bearer Token)         无状态，适合 API
+ORM           Entity Framework Core      开发效率高
+WebSocket     SignalR                    与 ASP.NET Core 深度集成
+Excel 解析    EPPlus / ClosedXML         简单易用
+定时任务      BackgroundService / Quartz.NET  报警巡检、快照存储
+
+============================================================
+
+下一步: 确认需求文档后，开始 M1 开发（数据库建表 + Excel 导入功能）。
+
+============================================================
+
+附录 A: 氓洲隧道智能监控系统 — 功能清单
+
+基础架构
+  1. 力控桥接程序 — 多线程从 ForceControl 7.x 读取 3170+ Tag，写入 Redis Hash
+  2. Redis — 实时数据缓存，按设备分组（Hash Key=分组名, Field=Tag名, Value=最新值）
+  3. MySQL — 存储设备元数据、Tag映射、报警记录、用户权限、操作日志
+  4. ASP.NET Core Web API — RESTful + SignalR WebSocket，统一数据出口
+  5. Unity3D — 数字孪生可视化，通过 WebSocket 驱动模型动画和状态灯
+
+隧道区域
+  6. 7 个区域：左洞车道层、右洞车道层、左洞疏散通道、右洞疏散通道、北工作井、南工作井、南管理用房
+  7. Tag 根据前缀自动匹配区域（LeftACU→左洞，RightACU→右洞）
+
+设备类型（18 类组态设备）
+  8. 全功能型 6 类（车道指示器、射流风机、水泵、卷帘门、防火门、照明控制）— 数据+控制+状态
+  9. 监测型 4 类（电表、摄像头、COVI、风速风向）— 数据+状态，不支持下控
+  10. 纯监测型 3 类（三相电表、电器火灾、感温光纤）— 仅数据
+  11. 状态汇总型 5 类（消防电源、电力监控、射流风机主机、消防主机、卷帘门主机）— 仅状态
+  12. Tag 命名推测：Fan_001_IA（风机A相电流）、Pump_001_RUN（水泵运行）、COVI_001_CO（CO浓度）等
+
+设备管理
+  13. 死数据：唯一ID(类型+桩号)、名称、型号、厂家、铭牌、生产日期、安装日期、额定参数(JSON)
+  14. 活数据：从 Redis 实时读取的传感器值（电流、电压、状态位等）
+  15. Excel 批量导入：解析 → 自动按区域分类 → 按唯一ID去重 → 预览校验
+
+Tag 映射
+  16. 自动解析规则：Fan_001_IA → 设备类型=Fan, 编号=001, 字段=IA(A相电流)
+  17. 三相电机标准字段：UA/UB/UC(电压)、IA/IB/IC(电流)、PA/PB/PC/P(功率)、E(电度)、RUN/FAULT(状态)、START/STOP(控制)
+  18. M后缀过滤：M92、M100 等不写入 Redis
+  19. 映射表含字段编码、中文含义、单位、数据类型、是否报警字段
+
+实时数据服务
+  20. GET /api/data?zone=左洞车道层 → 返回该区域所有设备最新值（JSON）
+  21. GET /api/data?device=FAN_001 → 返回单设备所有Tag最新值
+  22. WebSocket /ws/realtime → 前端订阅区域/设备，每秒推送一次
+
+可配置数据表
+  23. 管理员定义表类型（如 tunnel_fan_status），选择区域、设备类型、显示字段、刷新间隔
+  24. 前端传表类型+时间 → API 返回完整表数据，无需写死前端
+  25. 配置热发布，无需重启服务
+
+Unity3D 集成
+  26. 模型版本管理：导出/导入模型ID、坐标、Tag绑定关系
+  27. 实时驱动：风机转速=f(电流), 状态灯(绿/黄/红)
+  28. 点击模型弹出设备详情面板（死数据+活数据）
+
+智能报警引擎
+  29. L1 预警（接近警戒值→日志）、L2 报警（超阈值→推送+U3D黄色）、L3 故障（停机/断线→短信+U3D红色+自动创工单）
+  30. 报警规则类型：单点阈值、变化率、趋势、多Tag关联、通讯超时、设备离线
+  31. 报警生命周期：触发 → 人工确认 → 处理中 → 恢复/关闭
+  32. 通知渠道：WebSocket(U3D)、短信(L3)、钉钉/企微(运维群)、邮件(日报汇总)
+
+权限与用户管理
+  33. 5 种角色：超管（所有隧道）、隧道管理员、运维工程师（可控制设备）、巡检人员（只读临时）、只读用户
+  34. 隧道级隔离：用户只能看到自己被授权的隧道的设备
+  35. 功能权限矩阵：创建隧道/管理设备/下发指令/查看数据/导出 分别控制
+  36. JWT Token 认证 + 登录失败锁定 + 操作日志审计
+
+消息中心
+  37. 报警消息：风机001 A相电流 165A 超限
+  38. 系统通知：版本更新、维护公告
+  39. 操作日志：admin 修改了 Fan_001 报警阈值
+  40. 工单消息：工单 #20260716-001 已分配给你
+  41. 设备日志：启动/停止/报警/恢复/操作 按时间线查询
+  42. 错误报告：通讯中断自动记录、数据异常标记、按日期导出
+
+历史数据与报表
+  43. 四级存储策略：原始(7天) / 分钟快照(30天) / 小时快照(1年) / 日汇总(永久)
+  44. 按时间范围查询：支持多Tag、自定义间隔、聚合方式、质量码
+  45. 按设备查询：一次性返回设备所有Tag的历史数据
+  46. 历史趋势曲线：多Tag叠加、双Y轴、时间缩放、报警标注、悬停提示
+  47. 数据对比查询：时间段对比(本周vs上周)、同类设备对比、关联参数对比
+  48. 数据采样查询：LTTB降采样算法，保留视觉特征
+  49. 聚合查询：按小时/天/周/月/年分组，支持 avg/max/min/sum/diff/p95
+  50. 历史数据导出：XLSX(多Sheet带图表) / CSV / PDF(排版+截图) / JSON
+  51. 异步导出机制：>10万条自动异步，任务ID轮询，24h临时下载
+  52. 自动报表：日报/周报/月报/年报/自定义，定时生成+多渠道推送
+
+数据开放与API管理
+  53. API密钥管理：独立Key创建/启用/禁用/重置
+  54. 调用配额与限流：QPS上限、日调用量、IP白名单
+  55. 接口级授权：细粒度到接口+方法的权限控制
+  56. 调用日志与统计：Key/接口/时间三维度统计
+  57. 熔断保护：单Key异常高频自动熔断
+  58. MQTT订阅推送：层级化主题、QoS分级、保留消息、通配符订阅
+  59. Webhook回调推送：事件过滤、重试策略、HMAC签名验证
+  60. 第三方系统对接：交通局/消防/电力/视频/气象/工单/GIS 8大系统
+  61. 接口文档自动生成：Swagger UI / OpenAPI 3.0 / 多语言SDK / Mock服务
+  62. 数据开放矩阵：REST/WebSocket/MQTT/Webhook/OPC UA/导出/SDK 7通道
+
+数据库表（15张）
+  63. zone（区域）、equipment（设备）、equipment_param（额定参数）
+  64. tag_mapping（Tag映射，核心表，~3200行）
+  65. tag_value_snapshot（历史快照，~230万/月）
+  66. alarm_rule（报警规则）、alarm_record（报警记录）
+  67. user、role、user_tunnel（用户+角色+隧道权限）
+  68. operation_log（操作日志）、device_log（设备日志）
+  69. table_config（前端表配置）、model_version、model_binding（U3D模型）
+
+性能指标
+  70. 实时延迟 < 500ms，API 响应 < 200ms，50+ WebSocket 并发
+  71. 数据保留：实时7天/分钟快照30天/小时快照1年
+
+里程碑
+  72. M0已完成 → M1数据库+Excel导入 → M2 Tag映射+API → M3 权限 → M4 报警 → M5 U3D → M6 前端配置 → M7 消息日志 → M8 工单巡检
+
+技术栈
+  73. ASP.NET Core 8.0 + MySQL 8.0 + Redis 7.x + JWT + EF Core + SignalR + EPPlus + Quartz.NET
